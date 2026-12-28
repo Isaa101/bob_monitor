@@ -3,9 +3,9 @@ name: BOB reservas monitor
 on:
   workflow_dispatch:
   schedule:
-    # Cada 5 minutos. Se empieza en el minuto 2 para evitar el pico
+    # Cada 15 minutos para moderar las consultas a Restoo. Se empieza en el minuto 2 para evitar el pico
     # habitual del inicio exacto de cada hora.
-    - cron: "2/5 * * * *"
+    - cron: "2,17,32,47 * * * *"
 
 permissions:
   contents: write

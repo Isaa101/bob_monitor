@@ -18,11 +18,12 @@ import json
 import os
 import sys
 import urllib.request
-from datetime import datetime
+from urllib.parse import urlencode, urlsplit, parse_qs
+from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from playwright.async_api import async_playwright, TimeoutError as PlaywrightTimeoutError
+from playwright.async_api import async_playwright
 
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
@@ -38,9 +39,10 @@ def load_config() -> dict:
         raise SystemExit(f"No encuentro {CONFIG_PATH.name}")
 
     data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-    data.setdefault("url", "https://www.bobalchimiaspicchi.com/prenota2.php")
+    data.setdefault("url", "https://bobalchimiaspicchi.myrestoo.net/it/reservar")
     data.setdefault("party_sizes", list(range(1, 9)))
     data.setdefault("headless", True)
+    data.setdefault("request_delay_seconds", 1.5)
     data.setdefault("timezone", "Europe/Rome")
     data.setdefault("notify_on_first_run", True)
     data.setdefault("notification", {"type": "ntfy", "server": "https://ntfy.sh"})
@@ -128,161 +130,159 @@ async def save_debug(page) -> None:
         pass
 
 
-async def wait_for_availability_update(page) -> None:
-    """
-    ResDiary añade la clase 'loading' mientras recalcula la disponibilidad.
-    """
-    try:
-        await page.wait_for_function(
-            """() => {
-                const el = document.querySelector(
-                    '#initial [data-bind*="requestingAvailability"]'
-                );
-                return !el || !el.classList.contains('loading');
-            }""",
-            timeout=10000,
-        )
-    except PlaywrightTimeoutError:
-        pass
-
-    await page.wait_for_timeout(700)
+# Restoo: el calendario indica si el servicio puede consultarse, no si
+# tiene plazas para el grupo. Solo se confirma mirando la pantalla de horarios.
+DATE_SELECTOR = 'label.js-date-button[data-booking-available]'
+SLOT_SELECTOR = 'label.js-select-datetime[data-booking-available]'
+NO_AVAILABILITY = "Nessuna disponibilità"
 
 
-async def select_party_size(page, size: int) -> None:
-    """
-    Selector real de ResDiary:
-      #party-size-input
-        .covers-input.dropdown-selected
-        .drop-list li
-    """
-    root = page.locator("#party-size-input")
-    await root.wait_for(state="visible", timeout=15000)
+async def goto_checked(page, url: str) -> None:
+    response = await page.goto(url, wait_until="domcontentloaded", timeout=30000)
+    if response is None or not response.ok:
+        status = response.status if response else "sin respuesta"
+        raise RuntimeError(f"Restoo devolvió HTTP {status}; no se actualiza el estado.")
 
-    selected_text = root.locator(".dropdown-selected .form-control")
-    current = (await selected_text.inner_text()).strip()
 
-    if current == str(size):
-        await wait_for_availability_update(page)
-        return
-
-    trigger = root.locator(".covers-input.dropdown-selected")
-
-    # Clic DOM: evita "element is outside of the viewport" causado por
-    # las transformaciones/scroll de la página exterior.
-    await trigger.evaluate("el => el.click()")
-
-    options = root.locator(".drop-list li")
-    exact_option = None
-
-    for i in range(await options.count()):
-        item = options.nth(i)
-        if (await item.inner_text()).strip() == str(size):
-            exact_option = item
-            break
-
-    if exact_option is None:
-        raise RuntimeError(f"No encuentro la opción {size} en el selector Persone.")
-
-    await exact_option.evaluate("el => el.click()")
-
-    await page.wait_for_function(
-        """expected => {
-            const el = document.querySelector(
-                '#party-size-input .dropdown-selected .form-control'
-            );
-            return el && el.textContent.trim() === String(expected);
-        }""",
-        arg=size,
-        timeout=8000,
+async def discover_services(page) -> tuple[str, list[tuple[str, str]]]:
+    """Lee el formulario público y su lista de servicios de los seis días."""
+    await page.locator('#input_pax_adults').wait_for(state="visible", timeout=15000)
+    rows = await page.locator(DATE_SELECTOR).evaluate_all(
+        """els => els.map(el => ({
+            date: el.querySelector('input[name="button_date"]')?.value,
+            status: el.getAttribute('data-booking-available'),
+            blocked: el.classList.contains('is-closed') || el.classList.contains('is-unavailable')
+        }))"""
     )
+    # La web anuncia una ventana de hoy a hoy+5. Si faltan días,
+    # no confundimos un cambio de HTML con falta de mesas.
+    today = datetime.now(ROME).date()
+    expected = {(today + timedelta(days=i)).isoformat() for i in range(6)}
+    if not rows or {row["date"] for row in rows} != expected:
+        raise RuntimeError("Calendario Restoo inesperado: no aparecen los seis días previstos.")
 
-    await wait_for_availability_update(page)
+    action = await page.locator('form').filter(
+        has=page.locator('#input_pax_adults')
+    ).evaluate("form => form.action")
+    if urlsplit(action).netloc != urlsplit(page.url).netloc or not urlsplit(action).path.endswith('/seleccionar-horario'):
+        raise RuntimeError("Ha cambiado la dirección del formulario de horarios.")
 
-
-async def extract_available_dates(page) -> set[str]:
-    """
-    ResDiary marca las fechas no seleccionables con .disabled.
-    data-day tiene formato DD/MM/YYYY.
-    """
-    cells = page.locator(
-        '#datepicker td.day[data-action="selectDay"][data-day]:not(.disabled)'
+    services = await page.locator('label.js-service-button').evaluate_all(
+        """els => els.map(el => ({
+            id: el.querySelector('input[name="service"]')?.id,
+            time: el.querySelector('input[name="service"]')?.value,
+            status: el.getAttribute('data-booking-available'),
+            blocked: el.classList.contains('is-closed') || el.classList.contains('is-unavailable')
+        }))"""
     )
-
-    dates: set[str] = set()
-
-    for i in range(await cells.count()):
-        raw = (await cells.nth(i).get_attribute("data-day") or "").strip()
-
-        try:
-            dt = datetime.strptime(raw, "%d/%m/%Y")
-        except ValueError:
+    candidates = []
+    for row in rows:
+        day = row["date"]
+        if row["blocked"]:
             continue
+        if row["status"] != "1":
+            raise RuntimeError(f"Estado de fecha desconocido en {day}: {row['status']}")
+        matches = [service for service in services if
+                   (service["id"] or "").startswith(f"service-{day}-")]
+        if not matches:
+            raise RuntimeError(f"No encuentro los servicios de {day}; comprueba el formulario.")
+        for service in matches:
+            if service["blocked"]:
+                continue
+            if service["status"] != "1" or not service["time"]:
+                raise RuntimeError(f"Servicio inesperado en {day}: {service}")
+            candidates.append((day, service["time"]))
+    return action, sorted(set(candidates))
 
-        dates.add(dt.date().isoformat())
 
-    return dates
+def availability_url(action: str, day: str, time: str, adults: int) -> str:
+    """GET del mismo formulario que se envía al pulsar Continuare."""
+    params = {
+        "update_booking_id": "", "status_id": "1",
+        "pax": adults, "pax_children": 0, "date": day, "time": time,
+        "experience_id": "", "experience_tickets": "", "area_id": "",
+        "input_pax_adults": adults, "input_pax_children": 0,
+        "button_date": day, "booking-date": "", "booking-date_submit": "",
+    }
+    return action + "?" + urlencode(params)
+
+
+async def extract_slots(page, day: str, adults: int) -> list[str]:
+    """Distingue horarios reales de los bloques de horas no disponibles."""
+    query = parse_qs(urlsplit(page.url).query)
+    if query.get("date") != [day] or query.get("pax") != [str(adults)]:
+        raise RuntimeError("Restoo no devolvió la fecha y grupo solicitados.")
+    # La respuesta sin plazas muestra un encabezado específico.
+    headings = await page.locator("h2").all_text_contents()
+    if any(NO_AVAILABILITY.casefold() in h.casefold() for h in headings):
+        return []
+    if not any("scelga un orario" in h.casefold() for h in headings):
+        raise RuntimeError("No se reconoce la página de horarios de Restoo.")
+
+    rows = await page.locator(SLOT_SELECTOR).evaluate_all(
+        """els => els.map(el => ({
+            day: el.getAttribute('data-date'),
+            available: el.getAttribute('data-booking-available'),
+            blocked: el.classList.contains('is-unavailable') || el.classList.contains('is-closed'),
+            time: el.querySelector('.btn-block__label')?.textContent?.trim(),
+            area: el.getAttribute('data-area-id')
+        }))"""
+    )
+    if not rows:
+        raise RuntimeError("No aparecen opciones de horario; no se puede afirmar que esté lleno.")
+    slots = []
+    for row in rows:
+        if row["day"] != day:
+            raise RuntimeError("Restoo devolvió horarios de una fecha distinta.")
+        if row["blocked"]:
+            continue
+        if row["available"] != "1" or not row["time"]:
+            raise RuntimeError(f"Estado de horario inesperado: {row}")
+        slots.append(f"{row['time']} (zona {row['area']})")
+    return sorted(set(slots))
+
+
+async def scan_page(page, config: dict) -> dict[int, set[str]]:
+    await goto_checked(page, config["url"])
+    action, candidates = await discover_services(page)
+    result = {}
+    delay = max(1.0, float(config.get("request_delay_seconds", 1.5)))
+    for size in config["party_sizes"]:
+        if not isinstance(size, int) or not 1 <= size <= 8:
+            raise RuntimeError("party_sizes debe contener números enteros del 1 al 8.")
+        dates = set()
+        for day, service_time in candidates:
+            await asyncio.sleep(delay)
+            await goto_checked(page, availability_url(action, day, service_time, size))
+            slots = await extract_slots(page, day, size)
+            if slots:
+                dates.add(day)
+                print(f"  {day}, {size} adultos: {', '.join(slots)}", flush=True)
+        result[size] = dates
+        label = "persona" if size == 1 else "personas"
+        readable = ", ".join(sorted(dates)) if dates else "sin huecos detectados"
+        print(f"[{datetime.now(ROME):%Y-%m-%d %H:%M:%S}] {size} {label}: {readable}", flush=True)
+    return result
 
 
 async def check_once(config: dict, show_browser: bool = False) -> dict[int, set[str]]:
     async with async_playwright() as p:
-        launch_kwargs = {
-            "headless": not show_browser,
-        }
-
-        # GitHub Actions establece PLAYWRIGHT_CHANNEL=chrome y usa el Chrome
-        # preinstalado en ubuntu-latest. En local, si no existe esta variable,
-        # Playwright usa el Chromium que hayas instalado.
+        launch_kwargs = {"headless": not show_browser}
         channel = os.environ.get("PLAYWRIGHT_CHANNEL", "").strip()
         if channel:
             launch_kwargs["channel"] = channel
-
         browser = await p.chromium.launch(**launch_kwargs)
-
         page = await browser.new_page(
-            locale="it-IT",
-            timezone_id=config.get("timezone", "Europe/Rome"),
+            locale="it-IT", timezone_id=config.get("timezone", "Europe/Rome"),
             viewport={"width": 1280, "height": 900},
         )
-
         page.set_default_timeout(10000)
-        result: dict[int, set[str]] = {}
-
         try:
-            await page.goto(
-                config["url"],
-                wait_until="domcontentloaded",
-                timeout=30000,
-            )
-
-            await page.locator("#party-size-input").wait_for(
-                state="visible",
-                timeout=20000,
-            )
-
-            await wait_for_availability_update(page)
-
-            for size in config["party_sizes"]:
-                await select_party_size(page, int(size))
-                dates = await extract_available_dates(page)
-                result[int(size)] = dates
-
-                label = "persona" if int(size) == 1 else "personas"
-                readable = ", ".join(sorted(dates)) if dates else "sin huecos detectados"
-
-                print(
-                    f"[{datetime.now(ROME):%Y-%m-%d %H:%M:%S}] "
-                    f"{size} {label}: {readable}",
-                    flush=True,
-                )
-
-            return result
-
+            return await scan_page(page, config)
         except Exception:
             await save_debug(page)
             raise
-
         finally:
-            await page.close()
             await browser.close()
 
 
@@ -315,6 +315,7 @@ async def main() -> int:
     parser.add_argument("--once", action="store_true")
     parser.add_argument("--show-browser", action="store_true")
     parser.add_argument("--test-notification", action="store_true")
+    parser.add_argument("--dry-run", action="store_true", help="Consulta sin avisar ni cambiar state.json")
     args = parser.parse_args()
 
     config = load_config()
@@ -328,6 +329,9 @@ async def main() -> int:
         print("Notificación de prueba enviada.", flush=True)
         return 0
 
+    if not args.dry_run and not str(config.get("notification", {}).get("topic", "")).strip():
+        print("[ERROR] Falta NTFY_TOPIC. Configúralo como Secret o usa --dry-run.", file=sys.stderr)
+        return 1
     previous_state = load_state()
 
     try:
@@ -339,6 +343,10 @@ async def main() -> int:
             flush=True,
         )
         return 1
+
+    if args.dry_run:
+        print("Prueba completada sin alertas ni cambios de estado.", flush=True)
+        return 0
 
     active = flatten(result)
     previous = set(previous_state.get("active", []))
@@ -359,7 +367,7 @@ async def main() -> int:
                 (
                     f"Se ha detectado una fecha disponible para "
                     f"{size} {label}: {pretty_date(date_s)}.\n"
-                    f"Abre la web cuanto antes. "
+                    f"Consulta la sala y los horarios en la web. "
                     f"El monitor no reserva automáticamente."
                 ),
             )
@@ -369,8 +377,11 @@ async def main() -> int:
                 flush=True,
             )
 
-    save_state(active)
-    print("Estado guardado correctamente.", flush=True)
+    if not initialized or active != previous:
+        save_state(active)
+        print("Estado guardado correctamente.", flush=True)
+    else:
+        print("Sin cambios respecto a la comprobación anterior.", flush=True)
     return 0
 
 

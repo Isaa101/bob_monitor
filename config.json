@@ -1,5 +1,5 @@
 {
-  "url": "https://www.bobalchimiaspicchi.com/prenota2.php",
+  "url": "https://bobalchimiaspicchi.myrestoo.net/it/reservar",
   "party_sizes": [
     1,
     2,
@@ -16,5 +16,6 @@
   "notification": {
     "type": "ntfy",
     "server": "https://ntfy.sh"
-  }
+  },
+  "request_delay_seconds": 1.5
 }
